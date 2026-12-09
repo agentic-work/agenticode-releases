@@ -159,10 +159,42 @@ function Assert-NotHtml {
 # --- version ---------------------------------------------------------------
 $VERSION_RE = '^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'
 
-function Resolve-Version {
-  param([string]$Base, [string]$WorkDir)
+function Get-PointerUrl {
+  param([string]$Base)
   $url = "$Base/latest.txt"
   if (-not $env:AGENTICODE_INSTALL_BASE) { $url = "https://raw.githubusercontent.com/$RELEASES_REPO/main/latest.txt" }
+  return $url
+}
+
+# $true when version $A is older than $B. Numeric x.y.z; a pre-release is
+# older than its release.
+function Test-VersionOlder {
+  param([string]$A, [string]$B)
+  $ca = [version](($A -split '[-+]')[0])
+  $cb = [version](($B -split '[-+]')[0])
+  if ($ca -ne $cb) { return ($ca -lt $cb) }
+  return (($A -match '-') -and ($B -notmatch '-'))
+}
+
+# A pinned install never needs the pointer; it is read only to say when the
+# pin is behind it.
+function Write-PinBehind {
+  param([string]$Base, [string]$WorkDir, [string]$Pinned)
+  try {
+    $file = Join-Path $WorkDir 'latest-for-pin.txt'
+    if (-not (Try-Download -Url (Get-PointerUrl -Base $Base) -OutFile $file)) { return }
+    $raw = (Get-Content -Raw -Path $file).Trim()
+    if ($raw -notmatch $VERSION_RE) { return }
+    $latest = $raw.TrimStart('v')
+    if (Test-VersionOlder -A $Pinned -B $latest) {
+      Write-Warn "pinned: $Pinned is older than the latest release, $latest"
+    }
+  } catch { }
+}
+
+function Resolve-Version {
+  param([string]$Base, [string]$WorkDir)
+  $url = Get-PointerUrl -Base $Base
   $file = Join-Path $WorkDir 'latest.txt'
   if (-not (Try-Download -Url $url -OutFile $file)) {
     Stop-WithError "could not fetch the version pointer: $url" `
@@ -288,6 +320,44 @@ function Save-InstallBase {
   }
 }
 
+# Where the binary went, in ~/.agenticode/install-path: agenticode's
+# self-update replaces that file, wherever the prefix is. Only after a verified
+# install. Not fatal: without it only the default locations update themselves.
+function Save-InstallPath {
+  param([string]$Dest)
+  try {
+    $dir = Join-Path $HOME '.agenticode'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $full = [IO.Path]::GetFullPath($Dest)
+    Set-Content -LiteralPath (Join-Path $dir 'install-path') -Value $full -NoNewline -Encoding utf8
+  } catch {
+    Write-Warn "could not record where agenticode was installed; re-run this installer to upgrade $Dest"
+  }
+}
+
+# Default source: an install-base left by an earlier endpoint install would
+# keep self-update on that endpoint, so it goes. Only after a verified install.
+function Remove-InstallBase {
+  $file = Join-Path (Join-Path $HOME '.agenticode') 'install-base'
+  if (-not (Test-Path -LiteralPath $file)) { return }
+  try {
+    Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+    Write-Host "updates now come from github.com/$RELEASES_REPO (removed $file)"
+  } catch {
+    Write-Warn "could not remove $file; agenticode will keep updating from the endpoint in it"
+  }
+}
+
+# Copies an upgrade moved aside. One still running cannot be deleted; a later
+# run gets it.
+function Remove-OldCopies {
+  param([string]$Dir)
+  Get-ChildItem -LiteralPath $Dir -Filter "$BIN_NAME.exe.old.*" -File -Force -ErrorAction SilentlyContinue |
+    ForEach-Object {
+      try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { }
+    }
+}
+
 # ===========================================================================
 # main
 # ===========================================================================
@@ -401,27 +471,59 @@ try {
   # Stage inside the destination directory so the final move is a rename on
   # the same volume — an interrupted install can never leave a half-written
   # agenticode.exe at $DEST.
+  # Windows will not delete or overwrite a running agenticode.exe, but it will
+  # rename it. So the installed exe moves aside and the new one moves in; the
+  # running session keeps its copy and the next start gets the new one.
   $stage = Join-Path $PREFIX (".$BIN_NAME.install." + $PID + '.tmp')
+  $aside = "$DEST.old." + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmssfff')
+  $movedAside = $false
   try {
     Copy-Item -LiteralPath $downloaded -Destination $stage -Force
-    if (Test-Path -LiteralPath $DEST) { Remove-Item -LiteralPath $DEST -Force }
-    Move-Item -LiteralPath $stage -Destination $DEST -Force
+    if (Test-Path -LiteralPath $DEST) {
+      Move-Item -LiteralPath $DEST -Destination $aside -Force
+      $movedAside = $true
+    }
+    try {
+      Move-Item -LiteralPath $stage -Destination $DEST -Force
+    } catch {
+      # put the old one back rather than leave no agenticode.exe at all
+      if ($movedAside -and -not (Test-Path -LiteralPath $DEST)) {
+        Move-Item -LiteralPath $aside -Destination $DEST -Force
+      }
+      throw
+    }
   } catch {
     Stop-WithError "could not write $DEST — $($_.Exception.Message)" `
-      @('If agenticode is currently running, close it and re-run.')
+      @("Check that you can write to $PREFIX, then re-run.")
   } finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
   }
+  Remove-OldCopies -Dir $PREFIX
 
   Write-Host ''
   Write-Host "Installed agenticode $VERSION — $DEST"
-  Save-InstallBase -Root $env:AGENTICODE_INSTALL_BASE
+  Save-InstallPath -Dest $DEST
+  if ($env:AGENTICODE_INSTALL_BASE) {
+    Save-InstallBase -Root $env:AGENTICODE_INSTALL_BASE
+  } else {
+    Remove-InstallBase
+  }
+  if ($requested) { Write-PinBehind -Base $BASE -WorkDir $work -Pinned $VERSION }
 
   if (Add-ToUserPath -Dir $PREFIX) {
     Write-Host "Added $PREFIX to your user PATH (open a new terminal to pick it up)."
   } else {
     Write-Warn "Could not update your PATH automatically. Add this directory yourself:"
     Write-Host "    $PREFIX"
+  }
+
+  # A different agenticode earlier on PATH would keep winning; say so rather
+  # than let the user think the upgrade did nothing.
+  $first = Get-Command $BIN_NAME -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($first -and $first.Path -and
+      ([IO.Path]::GetFullPath($first.Path) -ine [IO.Path]::GetFullPath($DEST))) {
+    Write-Warn "another agenticode is earlier on your PATH: $($first.Path)"
+    Write-Warn "it will be used instead of $DEST until you reorder PATH"
   }
 
   Write-Host ''

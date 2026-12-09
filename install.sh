@@ -330,6 +330,62 @@ record_install_base() {
     fi
 }
 
+# Where the binary went, in ~/.agenticode/install-path: agenticode's
+# self-update replaces that file, wherever the prefix is. Only after a verified
+# install. Not fatal: without it only the default locations update themselves.
+record_install_path() {
+    [ -n "${HOME:-}" ] || return 0
+    _dir=$(cd "$PREFIX" 2>/dev/null && pwd -P) || return 0
+    _home="$HOME/.agenticode"
+    if mkdir -p "$_home" 2>/dev/null && (umask 077 && printf '%s\n' "$_dir/$BIN_NAME" > "$_home/install-path.new") 2>/dev/null \
+        && mv -f "$_home/install-path.new" "$_home/install-path"; then
+        :
+    else
+        rm -f "$_home/install-path.new" 2>/dev/null
+        warn "could not record where agenticode was installed; re-run this installer to upgrade $DEST"
+    fi
+}
+
+# Default source: an install-base left by an earlier endpoint install would
+# keep self-update on that endpoint, so it goes. Only after a verified install.
+forget_install_base() {
+    [ -n "${HOME:-}" ] || return 0
+    _file="$HOME/.agenticode/install-base"
+    [ -e "$_file" ] || [ -L "$_file" ] || return 0
+    if rm -f "$_file" 2>/dev/null; then
+        info "updates now come from github.com/$RELEASES_REPO (removed $_file)"
+    else
+        warn "could not remove $_file; agenticode will keep updating from the endpoint in it"
+    fi
+}
+
+# 0 when version $1 is older than $2. Numeric x.y.z; a pre-release is older
+# than its release.
+version_older() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        pa = (a ~ /-/); pb = (b ~ /-/)
+        sub(/[-+].*/, "", a); sub(/[-+].*/, "", b)
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) {
+            if (x[i] + 0 < y[i] + 0) exit 0
+            if (x[i] + 0 > y[i] + 0) exit 1
+        }
+        exit (pa && !pb) ? 0 : 1
+    }'
+}
+
+# A pinned install never needs the pointer; it is read only to say when the
+# pin is behind it.
+note_pin_behind() {
+    try_fetch "$LATEST_URL" "$TMP_DIR/latest.txt" || return 0
+    _latest=$(tr -d ' \t\r\n' < "$TMP_DIR/latest.txt")
+    _latest="${_latest#v}"
+    printf '%s' "$_latest" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' || return 0
+    if version_older "$VERSION" "$_latest"; then
+        warn "pinned: $VERSION is older than the latest release, $_latest"
+    fi
+}
+
 install_brainbow() {
     _bb=agenticode-brainbow.tar.gz
     _sums="$TMP_DIR/checksums.txt"
@@ -406,10 +462,12 @@ main() {
     TMP_DIR=$(mktemp -d 2>/dev/null) || die 'could not create a temporary directory'
     trap cleanup EXIT INT TERM HUP
 
+    PINNED=''
     if [ "$VERSION" = 'latest' ]; then
         VERSION=$(resolve_latest)
     else
         VERSION=$(normalize_version "$VERSION")
+        PINNED=1
     fi
     TAG="v$VERSION"
     ASSET_URL="$BASE/$TAG/$ASSET"
@@ -468,7 +526,13 @@ main() {
     printf '\n%sInstalled agenticode %s%s — %s\n' "$C_B" "$VERSION" "$C_0" "$DEST"
 
     install_brainbow
-    record_install_base "${AGENTICODE_INSTALL_BASE:-}"
+    record_install_path
+    if [ -n "${AGENTICODE_INSTALL_BASE:-}" ]; then
+        record_install_base "$AGENTICODE_INSTALL_BASE"
+    else
+        forget_install_base
+    fi
+    if [ -n "$PINNED" ]; then note_pin_behind; fi
 
     # Bun's musl runtime links the C++ runtime, which Alpine leaves out by default
     if is_musl && ! { [ -e /usr/lib/libstdc++.so.6 ] || [ -e /lib/libstdc++.so.6 ]; }; then
